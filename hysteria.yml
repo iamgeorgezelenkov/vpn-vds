@@ -1,0 +1,117 @@
+---
+# Hysteria2 на VDS. Запускается из deploy-hysteria.sh.
+- name: Hysteria2 на VDS
+  hosts: all
+  vars:
+    hy_version: v2.14.0
+    hy_sha256: fc25edff9948708cb00a4ff01f3bccde677660aca050133bb1ad46c6860362d2
+    hy_port: 443                 # UDP, не мешает Xray на TCP 443
+    hy_sni: www.bing.com         # имя в самоподписанном сертификате
+    hy_dir: /etc/hysteria
+    hy_bin: /usr/local/bin/hysteria
+    out_dir: "{{ lookup('env', 'HOME') }}/vpn-clients"
+  tasks:
+    - name: Установить openssl
+      ansible.builtin.apt:
+        name: [openssl]
+        update_cache: true
+        lock_timeout: 300
+      tags: [system]
+
+    - name: Скачать Hysteria и проверить контрольную сумму
+      ansible.builtin.get_url:
+        url: "https://github.com/HyNetworks/hysteria/releases/download/app/{{ hy_version }}/hysteria-linux-amd64"
+        dest: "{{ hy_bin }}"
+        checksum: "sha256:{{ hy_sha256 }}"
+        mode: "0755"
+      tags: [download]
+
+    - name: Каталог конфига
+      ansible.builtin.file:
+        path: "{{ hy_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Пароли и сертификат (создаются один раз)
+      ansible.builtin.shell: |
+        set -e
+        umask 077
+        cd {{ hy_dir }}
+        [ -s auth ] || openssl rand -hex 16 > auth
+        [ -s obfs ] || openssl rand -hex 16 > obfs
+        [ -s server.crt ] || openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+          -keyout server.key -out server.crt -subj "/CN={{ hy_sni }}" -days 3650
+      changed_when: false
+
+    - name: Конфиг сервера и клиентов
+      ansible.builtin.shell: |
+        set -e
+        umask 077
+        cd {{ hy_dir }}
+        AUTH=$(cat auth); OBFS=$(cat obfs)
+        PIN=$(openssl x509 -in server.crt -noout -fingerprint -sha256 | cut -d= -f2)
+        cat > config.yaml <<CONF
+        listen: :{{ hy_port }}
+        tls:
+          cert: {{ hy_dir }}/server.crt
+          key: {{ hy_dir }}/server.key
+        auth:
+          type: password
+          password: "$AUTH"
+        obfs:
+          type: salamander
+          salamander:
+            password: "$OBFS"
+        CONF
+        cat > laptop-hysteria.yaml <<CONF
+        server: {{ inventory_hostname }}:{{ hy_port }}
+        auth: "$AUTH"
+        tls:
+          sni: {{ hy_sni }}
+          insecure: true
+          pinSHA256: "$PIN"
+        obfs:
+          type: salamander
+          salamander:
+            password: "$OBFS"
+        socks5:
+          listen: 127.0.0.1:10809
+        CONF
+        echo "hysteria2://$AUTH@{{ inventory_hostname }}:{{ hy_port }}/?obfs=salamander&obfs-password=$OBFS&sni={{ hy_sni }}&insecure=1&pinSHA256=$PIN#vds-hysteria2" > phone-hysteria.txt
+        chown root:nogroup config.yaml server.crt server.key
+        chmod 640 config.yaml server.crt server.key
+      changed_when: false
+
+    - name: Служба systemd
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/hysteria.service
+        content: |
+          [Unit]
+          Description=Hysteria2
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          User=nobody
+          AmbientCapabilities=CAP_NET_BIND_SERVICE
+          ExecStart={{ hy_bin }} server -c {{ hy_dir }}/config.yaml
+          Restart=on-failure
+
+          [Install]
+          WantedBy=multi-user.target
+      tags: [service]
+
+    - name: Запустить Hysteria и включить автозапуск
+      ansible.builtin.systemd:
+        name: hysteria
+        enabled: true
+        state: restarted
+        daemon_reload: true
+      tags: [service]
+
+    - name: Скачать конфиги на ноутбук
+      ansible.builtin.fetch:
+        src: "{{ hy_dir }}/{{ item }}"
+        dest: "{{ out_dir }}/"
+        flat: true
+      loop: [laptop-hysteria.yaml, phone-hysteria.txt]
