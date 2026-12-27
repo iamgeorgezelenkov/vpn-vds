@@ -1,0 +1,82 @@
+---
+# Настраивает WireGuard на свежем VDS и забирает готовые конфиги клиентов.
+# Запускается из deploy.sh, руками править ничего не нужно.
+- name: WireGuard на VDS
+  hosts: all
+  vars:
+    wg_port: 51820
+    out_dir: "{{ lookup('env', 'HOME') }}/vpn-clients"
+  tasks:
+    - name: Установить пакеты
+      ansible.builtin.apt:
+        name: [wireguard, nftables]
+        update_cache: true
+        lock_timeout: 300   # на новом VDS apt часто занят автообновлением
+      tags: [system]
+
+    - name: Каталог для ключей
+      ansible.builtin.file:
+        path: /etc/wireguard/clients
+        state: directory
+        mode: "0700"
+
+    # Ключи создаются один раз на самом VDS, в репозиторий не попадают
+    - name: Ключи сервера, ноутбука и телефона
+      ansible.builtin.shell: |
+        umask 077
+        [ -s {{ item }}.key ] || wg genkey > {{ item }}.key
+        wg pubkey < {{ item }}.key > {{ item }}.pub
+      args:
+        chdir: /etc/wireguard/clients
+      loop: [server, laptop, phone]
+      changed_when: false
+
+    - name: Конфиг сервера (интерфейс VDS определяется сам)
+      ansible.builtin.shell: |
+        umask 077
+        cd /etc/wireguard/clients
+        cat > ../wg0.conf <<CONF
+        [Interface]
+        Address = 10.8.0.1/24
+        ListenPort = {{ wg_port }}
+        PrivateKey = $(cat server.key)
+        PostUp = sysctl -w net.ipv4.ip_forward=1
+        PostUp = nft add table ip wgnat; nft add chain ip wgnat post '{ type nat hook postrouting priority 100; }'; nft add rule ip wgnat post oifname "{{ ansible_facts['default_ipv4']['interface'] }}" ip saddr 10.8.0.0/24 masquerade
+        PostDown = nft delete table ip wgnat
+
+        [Peer]
+        PublicKey = $(cat laptop.pub)
+        AllowedIPs = 10.8.0.2/32
+
+        [Peer]
+        PublicKey = $(cat phone.pub)
+        AllowedIPs = 10.8.0.3/32
+        CONF
+      changed_when: false
+
+    - name: Конфиги клиентов
+      ansible.builtin.shell: |
+        umask 077
+        cd /etc/wireguard/clients
+        make() {
+          printf '[Interface]\nAddress = %s/32\nPrivateKey = %s\n%b\n[Peer]\nPublicKey = %s\nEndpoint = %s:%s\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n' \
+            "$2" "$(cat $1.key)" "$3" "$(cat server.pub)" "{{ inventory_hostname }}" "{{ wg_port }}" > $1.conf
+        }
+        # ноутбук: DNS меняется на время туннеля без пакета resolvconf
+        make laptop 10.8.0.2 'PostUp = cp /etc/resolv.conf /etc/resolv.conf.vpnbak; echo "nameserver 1.1.1.1" > /etc/resolv.conf\nPostDown = cp /etc/resolv.conf.vpnbak /etc/resolv.conf\n'
+        make phone 10.8.0.3 'DNS = 1.1.1.1\n'
+      changed_when: false
+
+    - name: Запустить WireGuard и включить автозапуск
+      ansible.builtin.systemd:
+        name: wg-quick@wg0
+        enabled: true
+        state: restarted
+      tags: [service]
+
+    - name: Скачать конфиги на ноутбук
+      ansible.builtin.fetch:
+        src: "/etc/wireguard/clients/{{ item }}.conf"
+        dest: "{{ out_dir }}/"
+        flat: true
+      loop: [laptop, phone]
