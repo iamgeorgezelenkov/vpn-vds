@@ -1,0 +1,125 @@
+---
+# Xray VLESS + Reality на VDS. Запускается из deploy-xray.sh.
+- name: Xray Reality на VDS
+  hosts: all
+  vars:
+    xray_version: v26.11.9
+    xray_sha256: b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82
+    xray_port: 443
+    xray_sni: www.microsoft.com   # сайт, под который маскируемся
+    xray_dir: /usr/local/etc/xray
+    xray_bin: /usr/local/bin/xray
+    out_dir: "{{ lookup('env', 'HOME') }}/vpn-clients"
+  tasks:
+    - name: Установить unzip и openssl
+      ansible.builtin.apt:
+        name: [unzip, openssl]
+        update_cache: true
+        lock_timeout: 300
+      tags: [system]
+
+    - name: Скачать Xray и проверить контрольную сумму
+      ansible.builtin.get_url:
+        url: "https://github.com/XTLS/Xray-core/releases/download/{{ xray_version }}/Xray-linux-64.zip"
+        dest: /root/xray.zip
+        checksum: "sha256:{{ xray_sha256 }}"
+      tags: [download]
+
+    - name: Распаковать бинарник
+      ansible.builtin.shell: unzip -o /root/xray.zip xray -d /usr/local/bin && chmod 755 {{ xray_bin }}
+      changed_when: false
+      tags: [download]
+
+    - name: Каталог конфига
+      ansible.builtin.file:
+        path: "{{ xray_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Ключи (создаются один раз)
+      ansible.builtin.shell: |
+        umask 077
+        cd {{ xray_dir }}
+        [ -s uuid ] || {{ xray_bin }} uuid > uuid
+        [ -s x25519 ] || {{ xray_bin }} x25519 > x25519
+        [ -s shortid ] || openssl rand -hex 8 > shortid
+      changed_when: false
+
+    - name: Конфиг сервера и клиентов
+      ansible.builtin.shell: |
+        set -e
+        umask 077
+        cd {{ xray_dir }}
+        ID=$(cat uuid); SID=$(cat shortid)
+        PRIV=$(awk '/^PrivateKey/ {print $NF}' x25519)
+        PUB=$(awk '/PublicKey/ {print $NF}' x25519)
+        cat > config.json <<CONF
+        {
+          "log": {"loglevel": "warning"},
+          "inbounds": [{
+            "listen": "0.0.0.0",
+            "port": {{ xray_port }},
+            "protocol": "vless",
+            "settings": {"clients": [{"id": "$ID", "flow": "xtls-rprx-vision"}], "decryption": "none"},
+            "streamSettings": {
+              "network": "raw",
+              "security": "reality",
+              "realitySettings": {"target": "{{ xray_sni }}:443", "serverNames": ["{{ xray_sni }}"], "privateKey": "$PRIV", "shortIds": ["$SID"]}
+            }
+          }],
+          "outbounds": [{"protocol": "freedom"}]
+        }
+        CONF
+        cat > laptop.json <<CONF
+        {
+          "log": {"loglevel": "warning"},
+          "inbounds": [{"listen": "127.0.0.1", "port": 10808, "protocol": "socks", "settings": {"udp": true}}],
+          "outbounds": [{
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": "{{ inventory_hostname }}", "port": {{ xray_port }}, "users": [{"id": "$ID", "flow": "xtls-rprx-vision", "encryption": "none"}]}]},
+            "streamSettings": {
+              "network": "raw",
+              "security": "reality",
+              "realitySettings": {"serverName": "{{ xray_sni }}", "fingerprint": "chrome", "password": "$PUB", "shortId": "$SID"}
+            }
+          }]
+        }
+        CONF
+        echo "vless://$ID@{{ inventory_hostname }}:{{ xray_port }}?encryption=none&flow=xtls-rprx-vision&security=reality&sni={{ xray_sni }}&fp=chrome&pbk=$PUB&sid=$SID&type=tcp#vds-reality" > phone.txt
+        chown root:nogroup config.json && chmod 640 config.json
+        {{ xray_bin }} run -test -config config.json
+      changed_when: false
+
+    - name: Служба systemd
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/xray.service
+        content: |
+          [Unit]
+          Description=Xray
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          User=nobody
+          AmbientCapabilities=CAP_NET_BIND_SERVICE
+          ExecStart={{ xray_bin }} run -config {{ xray_dir }}/config.json
+          Restart=on-failure
+
+          [Install]
+          WantedBy=multi-user.target
+      tags: [service]
+
+    - name: Запустить Xray и включить автозапуск
+      ansible.builtin.systemd:
+        name: xray
+        enabled: true
+        state: restarted
+        daemon_reload: true
+      tags: [service]
+
+    - name: Скачать конфиги на ноутбук
+      ansible.builtin.fetch:
+        src: "{{ xray_dir }}/{{ item }}"
+        dest: "{{ out_dir }}/"
+        flat: true
+      loop: [laptop.json, phone.txt]
