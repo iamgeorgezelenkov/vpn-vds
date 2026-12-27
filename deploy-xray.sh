@@ -43,7 +43,7 @@ UNIT
 sudo systemctl daemon-reload
 sudo systemctl restart xray-vds
 sleep 2
-SEEN="$(curl -4 -s -m 20 --socks5-hostname 127.0.0.1:10808 https://ifconfig.me || true)"
+SEEN="$(curl -s -m 20 --socks5-hostname 127.0.0.1:10808 https://api.ipify.org || true)"
 if [ "$SEEN" != "$IP" ]; then
   echo "ОШИБКА: через прокси виден IP '$SEEN', ожидался $IP. Лог:"
   sudo journalctl -u xray-vds -n 20 --no-pager
