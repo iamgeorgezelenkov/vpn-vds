@@ -4,8 +4,7 @@
 
 ## Запуск
 
-    curl -L https://github.com/iamgeorgezelenkov/wireguard-vds/archive/refs/heads/main.tar.gz | tar xz
-    bash wireguard-vds-main/deploy.sh IP_АДРЕС_VDS
+   curl -fL https://github.com/iamgeorgezelenkov/vpn-vds/archive/refs/heads/main.tar.gz | tar xz && bash vpn-vds-main/deploy.sh IP_АДРЕС_VDS
 
 Скрипт спросит sudo-пароль ноутбука и пароль root от VDS.
 В конце покажет QR-код для телефона. Конфиги лежат в ~/vpn-clients/IP/ (в них ключи, не публиковать).
